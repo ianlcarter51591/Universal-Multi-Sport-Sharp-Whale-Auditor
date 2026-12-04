@@ -16,11 +16,13 @@ from auditor_core import FEATURED_MARKETS, PREFERRED_BOOK, SplitReading, format_
 from line_history import Movement, movement
 from scoring import TIER_RANK, TOTAL_CHECKS, Context, Scored, pair_warning, score_selection
 import market_edge
+import sharp_price
 from bet_links import best_link, market_map
 from split_history import persistence
 
 SIDE_COLUMNS = ["EVENT_ID", "GAME", "COMMENCE", "WHEN", "MARKET", "SELECTION", "PICK", "LINE", "PRICE", "TICKETS_%", "HANDLE_%", "GAP", "BET_SIZE_X",
-                "TOWARD", "CHECKS", "FLAGS", "SCORE", "TIER", "MONEY", "NOTE", "FAIR_%", "VS_MKT_EV_%", "REF_BOOKS", "OFF_MARKET", "LINK", "LINK_KIND"]
+                "TOWARD", "CHECKS", "FLAGS", "SCORE", "TIER", "MONEY", "NOTE", "FAIR_%", "VS_MKT_EV_%", "REF_BOOKS", "OFF_MARKET", "LINK", "LINK_KIND",
+                "PIN_LINE", "PIN_PRICE", "PIN_FAIR_%", "DK_FAIR_%", "GAP_PP", "PIN_EV_%", "NUMBER_PTS", "PLAY", "PIN_TOWARD"]
 
 
 @dataclass(frozen=True)
@@ -80,8 +82,9 @@ def evaluate_market(game: Mapping[str, Any], market: str, outcomes: Sequence[Map
 
 def scan_board(games: Sequence[Mapping[str, Any]], league: str, split_rows: Sequence[Mapping[str, Any]], history: pd.DataFrame,
                now: pd.Timestamp, split_hist: Optional[pd.DataFrame] = None, news_ids: Collection[str] = (),
-               preferred: str = PREFERRED_BOOK) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """(best, all_sides) for every game that has not started."""
+               preferred: str = PREFERRED_BOOK, pin_history: Optional[pd.DataFrame] = None) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """(best, all_sides) for every game that has not started. Every side also gets the Pinnacle price check (sharp_price):
+    PIN_EV_% / PLAY when Pinnacle prices the game, and PIN_TOWARD from `pin_history` (Pinnacle's saved lines)."""
     rec: List[Dict[str, Any]] = []
     for g in games:
         start = pd.to_datetime(g["commence_time"], utc=True)
@@ -99,7 +102,9 @@ def scan_board(games: Sequence[Mapping[str, Any]], league: str, split_rows: Sequ
                 t, h = (r.ticket_pct, r.handle_pct) if r else (None, None)
                 off = market_edge.edge(g, market, name, line, price, preferred, now) if book.get("key") == preferred else \
                     {"FAIR_%": None, "VS_MKT_EV_%": None, "REF_BOOKS": 0, "OFF_MARKET": False}
-                rec.append({"EVENT_ID": g["id"], "GAME": f"{g['away_team']} @ {g['home_team']}", "COMMENCE": g["commence_time"],
+                pin = sharp_price.evaluate(g, market, name, line, price, league, outcomes) if book.get("key") == preferred else dict(sharp_price.EMPTY)
+                pin["PIN_TOWARD"] = sharp_price.pin_toward(pin_history, g, market, name, now) if pin["PIN_FAIR_%"] is not None else None
+                rec.append({**pin, "EVENT_ID": g["id"], "GAME": f"{g['away_team']} @ {g['home_team']}", "COMMENCE": g["commence_time"],
                             "WHEN": format_commence(g["commence_time"]), "MARKET": market, "SELECTION": name, "PICK": pick_label(market, name, line, price),
                             "LINE": line, "PRICE": price, "TICKETS_%": t, "HANDLE_%": h, "GAP": None if t is None else round(h - t, 1),
                             "BET_SIZE_X": None if sc.bet_size is None else round(min(sc.bet_size, 99.0), 1),
