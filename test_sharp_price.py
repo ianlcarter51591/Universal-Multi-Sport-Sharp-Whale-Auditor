@@ -127,6 +127,14 @@ class TestPlaysView(UiCase):
         sig = pd.read_csv(Path(self.tmp.name) / "auditor_signals.csv")
         self.assertIn("PLAY", set(sig["TIER"]))
         self.assertTrue((Path(self.tmp.name) / sp.PIN_HISTORY_NAME).exists())
+        price_box = [c[2] for c in self.calls(fake, "metric") if c[2].get("label") == "Verdict (Pinnacle price)"]
+        self.assertEqual(len(price_box), 1)                              # the audit tab leads with the price verdict
+        self.assertTrue(price_box[0]["delta"].endswith("% per bet"))
+
+    def test_price_box_says_no_pinnacle_without_it(self):
+        fake = self.run_app()
+        box = [c[2] for c in self.calls(fake, "metric") if c[2].get("label") == "Verdict (Pinnacle price)"][0]
+        self.assertIn("NO PINNACLE", box["value"])
 
 
 if __name__ == "__main__":
