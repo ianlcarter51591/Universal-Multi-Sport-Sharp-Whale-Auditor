@@ -158,6 +158,7 @@ def build_css() -> str:
 CSS = build_css()
 
 
+PRICE_ICON = {"PLAY": "💰 PLAY", "THIN": "➖ THIN", "": "🚫 NO VALUE"}
 TIER_ICON = {"SHARP": "🔥 SHARP", "LEAN": "👀 LEAN", "PASS": "🚫 PASS", "FILTERED": "🧹 FILTERED", "NO DATA": "⛔ NO DATA"}
 
 
@@ -484,10 +485,15 @@ def render_audit(league: str, games: list[dict[str, Any]], odds_key: str, split_
     (st.caption if ticket is not None else st.warning)(source)
 
     st.divider()
-    c1, c2, c3 = st.columns(3)
+    priced = market in FEATURED_MARKETS and book.get("key") == "draftkings"
+    pe = sharp_price.evaluate(game, market, name, line, price, league, outcomes) if priced else dict(sharp_price.EMPTY)
+    c0, c1, c2, c3 = st.columns(4)
     gap_text = "n/a" if ticket is None else f"{handle - ticket:+.1f}% vs Public Bets"
+    with c0:
+        st.metric(label="Verdict (Pinnacle price)", value=PRICE_ICON.get(pe["PLAY"], "🚫 NO VALUE") if pe["PIN_EV_%"] is not None else "⛔ NO PINNACLE",
+                  delta="n/a" if pe["PIN_EV_%"] is None else f"{pe['PIN_EV_%']:+.1f}% per bet", delta_color="off")
     with c1:
-        st.metric(label="Auditor Verdict", value=TIER_ICON[sc.tier], delta=f"{sc.points}/{TOTAL_CHECKS} checks met", delta_color="off")
+        st.metric(label="Whale verdict (context)", value=TIER_ICON[sc.tier], delta=f"{sc.points}/{TOTAL_CHECKS} checks met", delta_color="off")
     with c2:
         st.metric(label="Handle vs. Ticket Gap" + ("" if ticket is None else f" ({ticket:.0f}% bets)"),
                   value="n/a" if handle is None else f"{handle:.0f}% Handle", delta=gap_text)
@@ -501,8 +507,7 @@ def render_audit(league: str, games: list[dict[str, Any]], odds_key: str, split_
             st.dataframe(pair, use_container_width=True, hide_index=True)
             warn = pair_warning(pd.to_numeric(pair["TICKETS_%"], errors="coerce").dropna().tolist(), pd.to_numeric(pair["HANDLE_%"], errors="coerce").dropna().tolist())
             st.caption(warn or "In a two-way market the sides mirror each other: the money is on the side with the positive gap.")
-    if market in FEATURED_MARKETS and book.get("key") == "draftkings":
-        pe = sharp_price.evaluate(game, market, name, line, price, league, outcomes)
+    if priced:
         st.markdown("### 💰 Pinnacle price check")
         if pe["PIN_FAIR_%"] is None:
             st.caption("Pinnacle has no comparable price for this side (not priced, or its line is more than "
@@ -530,7 +535,10 @@ def render_audit(league: str, games: list[dict[str, Any]], odds_key: str, split_
     st.table(pd.DataFrame(sc.rows))
     for note in sc.notes:
         st.caption("• " + note)
-    st.caption("SHARP = checks 1, 3, 4 and 5 all met. LEAN = check 1 plus at least one more. A pick that fails a noise filter shows as FILTERED.")
+    st.caption("The verdict that decides a bet is the Pinnacle price (first box): 💰 PLAY = DraftKings pays at least "
+               f"{sharp_price.PLAY_EV:g}% more than Pinnacle's fair price. The whale verdict (FILTERED / LEAN / SHARP) is context only: a PLAY "
+               "can show FILTERED (for example a +397 moneyline is outside the whale filter's price band) and is still a PLAY. "
+               "SHARP = checks 1, 3, 4 and 5 all met. LEAN = check 1 plus at least one more. A pick that fails a noise filter shows as FILTERED.")
     if mv is not None and mv.has_history:
         st.caption(f"First line this app saw: {mv.open_line} at {mv.open_ts} ({mv.n_points} readings). That is not necessarily the true opener.")
 
