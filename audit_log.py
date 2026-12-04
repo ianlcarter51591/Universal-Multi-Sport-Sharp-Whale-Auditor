@@ -8,6 +8,10 @@ scan before the game refreshes LAST_* (the last line the app saw, used as the cl
   RESULT  = graded at the SIGNAL line from The Odds API scores: Hit / Miss / Push.
 Hit rate gets a 95% Wilson interval; below MIN_GRADED picks everything is labelled "too early". At -110 a bettor needs
 52.4% to break even.
+PLAY picks (sharp_price: DraftKings' price beats Pinnacle's fair price) are logged as their own rows (TIER = PLAY, id ends
+in |PLAY) at the line and price when they first showed up, with PIN_EV (value at that moment) and PIN_FAIR. Before the game
+LAST_PIN_FAIR tracks Pinnacle's fair chance at the signal line; after it starts
+  CLV_EV  = 100 * (LAST_PIN_FAIR / 100 * decimal(SIG_PRICE) - 1): positive = the bet beat Pinnacle's closing price.
 Limit: the "closing line" is only the last line this app saw, so it is only as good as how often the app was opened.
 """
 from __future__ import annotations
@@ -21,9 +25,11 @@ from line_history import toward_move
 
 SIGNALS_NAME = "auditor_signals.csv"
 COLUMNS = ["SIGNAL_ID", "FIRST_SEEN", "LEAGUE", "EVENT_ID", "GAME", "COMMENCE", "MARKET", "SELECTION", "TIER", "SCORE", "TICKETS", "HANDLE",
-           "SIG_LINE", "SIG_PRICE", "LAST_TS", "LAST_LINE", "LAST_PRICE", "STATUS", "RESULT", "CLV", "OFF_EV", "OFF_MARKET", "FLAGS", "LOGGED_BY"]
+           "SIG_LINE", "SIG_PRICE", "LAST_TS", "LAST_LINE", "LAST_PRICE", "STATUS", "RESULT", "CLV", "OFF_EV", "OFF_MARKET", "FLAGS", "LOGGED_BY",
+           "PIN_EV", "PIN_FAIR", "LAST_PIN_FAIR", "CLV_EV"]
 CHECK_NAMES = ("1. Money gap", "2. Bigger bets", "3. Line moved", "4. Held 30 min", "5. Market tell")
-SIGNAL_TIERS = ("LEAN", "SHARP", "FILTERED")        # FILTERED picks are logged too, so the log can show whether the filters help
+SIGNAL_TIERS = ("LEAN", "SHARP", "FILTERED")
+PLAY_TIER = "PLAY"        # FILTERED picks are logged too, so the log can show whether the filters help
 REAL_TIERS = ("LEAN", "SHARP")
 MIN_GRADED = 50
 BREAKEVEN_PCT = 52.38
@@ -44,7 +50,8 @@ def normalize(df: Optional[pd.DataFrame]) -> pd.DataFrame:
         if c not in out.columns:
             out[c] = pd.NA
     out = out[COLUMNS]
-    numeric = ("SCORE", "TICKETS", "HANDLE", "SIG_LINE", "SIG_PRICE", "LAST_LINE", "LAST_PRICE", "CLV", "OFF_EV")
+    numeric = ("SCORE", "TICKETS", "HANDLE", "SIG_LINE", "SIG_PRICE", "LAST_LINE", "LAST_PRICE", "CLV", "OFF_EV", "PIN_EV", "PIN_FAIR",
+               "LAST_PIN_FAIR", "CLV_EV")
     for c in COLUMNS:
         out[c] = pd.to_numeric(out[c], errors="coerce") if c in numeric else out[c].astype(object)   # text columns stay text even when all empty
     return out.drop_duplicates("SIGNAL_ID", keep="last").reset_index(drop=True)
@@ -100,6 +107,31 @@ def record(signals: pd.DataFrame, best: pd.DataFrame, league: str, now_iso: str,
     return normalize(pd.concat([log, add], ignore_index=True)), len(add)
 
 
+def record_plays(signals: pd.DataFrame, all_sides: pd.DataFrame, league: str, now_iso: str, logged_by: str = "app") -> Tuple[pd.DataFrame, int]:
+    """Log every PLAY side (DraftKings beats Pinnacle's fair price) not logged yet, as its own row at this line and price.
+    (log, number added)."""
+    log = normalize(signals)
+    if all_sides is None or all_sides.empty or "PLAY" not in all_sides.columns:
+        return log, 0
+    p = all_sides[all_sides["PLAY"].eq(PLAY_TIER)].copy()
+    if p.empty:
+        return log, 0
+    p["_id"] = [signal_id(e, m, s) + "|PLAY" for e, m, s in zip(p["EVENT_ID"], p["MARKET"], p["SELECTION"])]
+    p = p[~p["_id"].isin(set(log["SIGNAL_ID"]))].drop_duplicates("_id")
+    if p.empty:
+        return log, 0
+    add = pd.DataFrame({
+        "SIGNAL_ID": p["_id"].to_numpy(), "FIRST_SEEN": now_iso, "LEAGUE": league, "EVENT_ID": p["EVENT_ID"].to_numpy(),
+        "GAME": p["GAME"].to_numpy(), "COMMENCE": p["COMMENCE"].to_numpy(), "MARKET": p["MARKET"].to_numpy(),
+        "SELECTION": p["SELECTION"].to_numpy(), "TIER": PLAY_TIER, "SCORE": np.nan, "TICKETS": p["TICKETS_%"].to_numpy(),
+        "HANDLE": p["HANDLE_%"].to_numpy(), "SIG_LINE": p["LINE"].to_numpy(), "SIG_PRICE": p["PRICE"].to_numpy(),
+        "LAST_TS": now_iso, "LAST_LINE": p["LINE"].to_numpy(), "LAST_PRICE": p["PRICE"].to_numpy(), "STATUS": "Pending",
+        "RESULT": pd.NA, "CLV": np.nan, "OFF_EV": np.nan, "OFF_MARKET": "", "FLAGS": p["FLAGS"].to_numpy() if "FLAGS" in p.columns else pd.NA,
+        "LOGGED_BY": logged_by, "PIN_EV": p["PIN_EV_%"].to_numpy(), "PIN_FAIR": p["PIN_FAIR_%"].to_numpy(),
+        "LAST_PIN_FAIR": p["PIN_FAIR_%"].to_numpy(), "CLV_EV": np.nan})
+    return normalize(pd.concat([log, add], ignore_index=True)), len(add)
+
+
 def update_closing(signals: pd.DataFrame, all_sides: pd.DataFrame, now: pd.Timestamp) -> pd.DataFrame:
     """Refresh LAST_* of pending signals whose game has not started, from the latest scan."""
     log = normalize(signals)
@@ -130,6 +162,10 @@ def finalize_clv(signals: pd.DataFrame, now: pd.Timestamp) -> pd.DataFrame:
     started = (pd.to_datetime(log["COMMENCE"], utc=True, errors="coerce") <= now).to_numpy()
     if started.any():
         log.loc[started, "CLV"] = log[started].apply(_clv, axis=1).to_numpy()
+        price = pd.to_numeric(log["SIG_PRICE"], errors="coerce")
+        dec = np.where(price > 0, 1.0 + price / 100.0, 1.0 + 100.0 / price.abs())
+        clv_ev = 100.0 * (pd.to_numeric(log["LAST_PIN_FAIR"], errors="coerce") / 100.0 * dec - 1.0)
+        log.loc[started, "CLV_EV"] = clv_ev[started].round(2).to_numpy()
     return log
 
 
@@ -209,16 +245,20 @@ def _summarize(group: pd.DataFrame) -> Dict[str, float]:
     hits, n = float((decided["RESULT"] == "Hit").sum()), float(len(decided))
     lo, hi = wilson(hits, n)
     clv = pd.to_numeric(group["CLV"], errors="coerce").dropna()
+    clv_ev = pd.to_numeric(group["CLV_EV"], errors="coerce").dropna() if "CLV_EV" in group.columns else pd.Series(dtype=float)
     return {"SIGNALS": float(len(group)), "GRADED": n, "HIT_%": 100.0 * hits / n if n else np.nan, "LOW_%": lo, "HIGH_%": hi,
-            "BEAT_CLOSE_%": 100.0 * float((clv > 0).mean()) if len(clv) else np.nan, "CLV_COUNT": float(len(clv))}
+            "BEAT_CLOSE_%": 100.0 * float((clv > 0).mean()) if len(clv) else np.nan, "CLV_COUNT": float(len(clv)),
+            "ROI_%": _profit(group)[1], "PIN_CLV_EV_%": float(clv_ev.mean()) if len(clv_ev) else np.nan,
+            "BEAT_PIN_%": 100.0 * float((clv_ev > 0).mean()) if len(clv_ev) else np.nan}
 
 
 def source(log: pd.DataFrame) -> pd.Series:
     """Why each pick was logged: both, off-market only (money gap did not qualify), whale only, or filtered as noise."""
     off = log["OFF_MARKET"].eq("Y")
     real = log["TIER"].isin(REAL_TIERS)
-    return pd.Series(np.select([off & real, off & ~real, real, log["TIER"].eq("FILTERED")], ["Off-market + whale", "Off-market only", "Whale only", "Filtered"], "Other"),
-                     index=log.index)
+    play = log["TIER"].eq(PLAY_TIER)
+    return pd.Series(np.select([play, off & real, off & ~real, real, log["TIER"].eq("FILTERED")],
+                               ["Pinnacle PLAY", "Off-market + whale", "Off-market only", "Whale only", "Filtered"], "Other"), index=log.index)
 
 
 def _profit(group: pd.DataFrame) -> Tuple[float, float]:
@@ -267,7 +307,7 @@ def pick_key(log: pd.DataFrame) -> pd.Series:
     different event ids for the same game."""
     day = pd.to_datetime(log["COMMENCE"], utc=True, errors="coerce").dt.tz_convert("America/New_York").dt.strftime("%Y-%m-%d")
     return (log["LEAGUE"].astype(str) + "|" + day.fillna("") + "|" + log["GAME"].astype(str) + "|" + log["MARKET"].astype(str)
-            + "|" + log["SELECTION"].astype(str))
+            + "|" + log["SELECTION"].astype(str) + np.where(log["TIER"].astype(str).eq(PLAY_TIER), "|PLAY", ""))
 
 
 def merge_logs(app_log: pd.DataFrame, collector_log: pd.DataFrame) -> pd.DataFrame:
@@ -288,7 +328,7 @@ def merge_logs(app_log: pd.DataFrame, collector_log: pd.DataFrame) -> pd.DataFra
 def summary(signals: pd.DataFrame, by: str = "TIER") -> pd.DataFrame:
     """Hit rate with interval and share of picks that beat the close, by TIER or MARKET."""
     log = normalize(signals)
-    cols = [by, "SIGNALS", "GRADED", "HIT_%", "LOW_%", "HIGH_%", "BEAT_CLOSE_%", "CLV_COUNT"]
+    cols = [by, "SIGNALS", "GRADED", "HIT_%", "LOW_%", "HIGH_%", "ROI_%", "BEAT_CLOSE_%", "CLV_COUNT", "PIN_CLV_EV_%", "BEAT_PIN_%"]
     if log.empty:
         return pd.DataFrame(columns=cols)
     if by == "SOURCE":
@@ -297,12 +337,32 @@ def summary(signals: pd.DataFrame, by: str = "TIER") -> pd.DataFrame:
     return pd.DataFrame(rows, columns=cols)
 
 
+def play_verdict(signals: pd.DataFrame) -> List[str]:
+    """Plain-English reading of the Pinnacle PLAY picks: closing value first (it shows an edge long before win / loss does)."""
+    log = normalize(signals)
+    p = log[log["TIER"].eq(PLAY_TIER)]
+    if p.empty:
+        return ["No PLAY picks logged yet. They're saved automatically whenever the Board shows one (Pinnacle must be on)."]
+    s = _summarize(p)
+    out = [f"PLAY picks: {int(s['SIGNALS'])} logged, {int(s['GRADED'])} graded."]
+    n_clv = int(pd.to_numeric(p["CLV_EV"], errors="coerce").notna().sum())
+    if n_clv >= 30:
+        good = s["PIN_CLV_EV_%"] > 0
+        out.append(f"Against Pinnacle's closing price they averaged {s['PIN_CLV_EV_%']:+.1f}% ({s['BEAT_PIN_%']:.0f}% of {n_clv} beat it). "
+                   + ("That's what a real edge looks like: keep betting them." if good else "That's no edge yet: don't raise stakes."))
+    elif n_clv:
+        out.append(f"Closing value so far {s['PIN_CLV_EV_%']:+.1f}% on {n_clv} picks: too few to judge (about 30 needed).")
+    if s["GRADED"] >= MIN_GRADED and np.isfinite(s["ROI_%"]):
+        out.append(f"Win/loss: {s['HIT_%']:.1f}% hits, ROI {s['ROI_%']:+.1f}% at the prices taken.")
+    return out
+
+
 def verdict(signals: pd.DataFrame) -> List[str]:
     """Cautious plain-English reading of the log."""
     all_log = normalize(signals)
     log = all_log[all_log["TIER"].isin(REAL_TIERS)]
     if log.empty:
-        return ["No signals logged yet. Open the Board tab on game days: every LEAN / SHARP pick is saved automatically."]
+        return ["No signals logged yet (whale). Open the Board tab on game days: every LEAN / SHARP pick is saved automatically."]
     s = _summarize(log)
     out: List[str] = []
     if s["GRADED"] < MIN_GRADED:
