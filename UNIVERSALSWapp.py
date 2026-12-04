@@ -18,7 +18,7 @@ from typing import Any, Mapping, Optional
 import pandas as pd
 import streamlit as st
 
-REQUIRED_FILES = ("auditor_core.py", "dk_splits.py", "cloud_store.py", "persist.py", "line_history.py", "scoring.py", "board_scan.py", "audit_log.py", "split_history.py", "parlay.py", "parlay_ui.py", "bet_links.py", "market_edge.py", "row_click.py", "collector.py")
+REQUIRED_FILES = ("auditor_core.py", "dk_splits.py", "cloud_store.py", "persist.py", "line_history.py", "scoring.py", "board_scan.py", "audit_log.py", "split_history.py", "parlay.py", "parlay_ui.py", "bet_links.py", "market_edge.py", "row_click.py", "collector.py", "sharp_price.py")
 _missing = [f for f in REQUIRED_FILES if not (Path(__file__).resolve().parent / f).exists()]
 if _missing:
     st.error("These files are missing from the app folder in GitHub: " + ", ".join(_missing) + ". Upload them next to this file and reboot the app.")
@@ -30,6 +30,7 @@ import collector
 import persist
 import split_history as sh
 import market_edge
+import sharp_price
 import row_click
 import parlay_ui
 from auditor_core import (
@@ -216,8 +217,9 @@ def render_sidebar() -> tuple[str, str, str, ManualInputs]:
             handle_pct = st.slider("Public Handle % (% of Money)", min_value=0.0, max_value=100.0, value=50.0)
             use_move = st.checkbox("Use manual line movement")
             move = st.number_input("Line movement from open (negative = toward this pick)", value=0.0, step=0.5)
-        st.checkbox("Compare against Pinnacle only (DraftKings + Pinnacle)", key="aud_pinnacle",
-                    help="One request for just these two books: about the same credits as the normal US pull, and Pinnacle (the sharpest price) is the reference. Other US books are not loaded. Games Pinnacle has not priced are skipped.")
+        st.checkbox("Compare against Pinnacle (DraftKings + Pinnacle)", key="aud_pinnacle", value=True,
+                    help="Needed for PLAY picks. One request for just these two books (3 credits per league, cached 10 minutes): Pinnacle is "
+                         "the sharpest price and the reference. Untick to load every US book instead (no PLAY picks then).")
         status = cloud_store.status()
         (st.caption if status["level"] == "ok" else st.warning)(("💾 " if status["level"] == "ok" else "⚠️ ") + status["text"])
         level, text = collector.status_line(get_collector()["status"], pd.Timestamp.now(tz="UTC"))
@@ -302,6 +304,18 @@ def get_history() -> pd.DataFrame:
     return st.session_state["aud_history"]
 
 
+def get_pin_history() -> pd.DataFrame:
+    """Saved Pinnacle line readings (loaded once per session): used for PIN_TOWARD (is Pinnacle moving toward a side?)."""
+    if "aud_pin_history" not in st.session_state:
+        st.session_state["aud_pin_history"] = persist.load(sharp_price.PIN_HISTORY_NAME, HIST_COLUMNS)
+    return st.session_state["aud_pin_history"]
+
+
+def store_pin_history(history: pd.DataFrame) -> None:
+    """Save Pinnacle line readings."""
+    st.session_state["aud_pin_history"] = persist.save(sharp_price.PIN_HISTORY_NAME, history, ["TS"] + HIST_KEY, HIST_COLUMNS)
+
+
 def get_signals() -> pd.DataFrame:
     """Saved signal log (loaded once per session)."""
     if "aud_signals" not in st.session_state:
@@ -333,39 +347,67 @@ def store_signals(signals: pd.DataFrame, force: bool = False) -> None:
 
 # --- Tabs -----------------------------------------------------------------------
 def render_board(best: pd.DataFrame, split_status: str, split_rows: list, diag: str, hist_rows: int, all_sides: Optional[pd.DataFrame] = None) -> None:
-    """Ranked table of every game / market."""
+    """PLAY picks first (DraftKings beats Pinnacle), then the whale views."""
     (st.caption if split_rows else st.warning)(split_status)
     if best.empty:
         st.info("No upcoming games to scan.")
         return
+    sides = all_sides if all_sides is not None else pd.DataFrame()
+    has_pin = "PIN_FAIR_%" in sides.columns and sides["PIN_FAIR_%"].notna().any()
+    plays = sharp_price.rank(sides) if has_pin else pd.DataFrame()
     tiers = best["TIER"].value_counts()
+    n_play = int((plays["PLAY"] == "PLAY").sum()) if len(plays) else 0
     cols5 = st.columns(5)
-    for col, label, value in zip(cols5, ("SHARP", "LEAN", "Filtered as noise", "Markets scanned", "Line readings saved"),
-                                 (int(tiers.get("SHARP", 0)), int(tiers.get("LEAN", 0)), int(tiers.get("FILTERED", 0)), len(best), hist_rows)):
+    for col, label, value in zip(cols5, ("PLAY", "Pinnacle priced", "Whale LEAN / SHARP", "Markets scanned", "Line readings saved"),
+                                 (n_play, int(sides["PIN_FAIR_%"].notna().sum()) if has_pin else 0,
+                                  int(tiers.get("SHARP", 0) + tiers.get("LEAN", 0)), len(best), hist_rows)):
         with col:
             st.metric(label, value)
     if not split_rows:
-        st.warning("No real splits loaded, so every market shows NO DATA. Nothing is scored from made-up numbers.")
-    has_ref = all_sides is not None and "OFF_MARKET" in all_sides.columns
-    show = st.selectbox("Show", ["LEAN and SHARP", "Filtered as noise", "Everything"] + (["Off-market (DraftKings pays more than other books)"] if has_ref else []))
+        st.warning("No real splits loaded, so every whale market shows NO DATA. Nothing is scored from made-up numbers.")
+    plays_view = "💰 PLAYS (DraftKings beats Pinnacle)"
+    views = ["Whale LEAN and SHARP", "Filtered as noise", "Everything (whale board)"]
+    if "OFF_MARKET" in sides.columns:
+        views.append("Off-market (DraftKings pays more than other books)")
+    views = [plays_view] + views if has_pin else views + [plays_view]     # PLAYS first whenever Pinnacle prices are loaded
+    show = st.selectbox("Show", views)
+    if show.startswith("💰"):
+        if not has_pin:
+            st.warning("No Pinnacle prices loaded. Tick **Compare against Pinnacle** in the sidebar (PLAY picks need it), or Pinnacle hasn't "
+                       "priced these games yet.")
+            return
+        if plays.empty:
+            st.info("No side is priced at or better than Pinnacle's fair price right now. That's normal: DraftKings' main lines are usually "
+                    "a few points worse than Pinnacle. Check again closer to game time, after news, or in another league.")
+            return
+        payload = plays.assign(VERDICT=[sharp_price.play_label(r) for r in plays.to_dict("records")]).reset_index(drop=True)
+        cols = ["VERDICT", "WHEN", "GAME", "MARKET", "PICK", "PIN_EV_%", "PIN_FAIR_%", "DK_FAIR_%", "PIN_LINE", "PIN_PRICE", "NUMBER_PTS",
+                "PIN_TOWARD", "GAP", "TIER"]
+        row_click.clickable_table(st, payload[cols], payload, open_in_audit, "aud_plays", use_container_width=True, hide_index=True)
+        st.caption(f"How to read it: 💰 PLAY = at DraftKings' price this bet is worth {sharp_price.PLAY_EV:g}%+ if Pinnacle's no-vig price is right "
+                   "(PIN_EV_%). 🔥 = Pinnacle has also moved toward this side since the app first saw it (DraftKings is slow to follow). "
+                   "➖ THIN = about fair (0 to 1%): not a bet on its own. PIN_FAIR_% = Pinnacle's chance for the side, adjusted for any "
+                   "half points DraftKings gives you (NUMBER_PTS = points better (+) or worse (-) than Pinnacle's line). DK_FAIR_% = "
+                   "DraftKings' own no-vig chance. GAP / TIER = the whale money signal, for context only. Every PLAY is logged at this price, "
+                   "and the Signal log shows whether they beat Pinnacle's closing price, the quickest honest test of an edge.")
+        st.caption("Before betting: check the price is still there, and skip games with late injury news (Pinnacle may already know, "
+                   "DraftKings may have pulled the line). 1 unit each; DraftKings can limit accounts that win this way.")
+        return
     if show.startswith("Off-market"):
-        view = all_sides[all_sides["OFF_MARKET"].fillna(False).astype(bool)].sort_values("VS_MKT_EV_%", ascending=False)
+        view = sides[sides["OFF_MARKET"].fillna(False).astype(bool)].sort_values("VS_MKT_EV_%", ascending=False)
         if view.empty:
             st.info(f"No side is {market_edge.OFF_MARKET_EV:g}%+ better at DraftKings than at the other books right now.")
     else:
-        view = best if show == "Everything" else best[best["TIER"].isin(["FILTERED"] if show == "Filtered as noise" else ["LEAN", "SHARP"])]
+        view = best if show.startswith("Everything") else best[best["TIER"].isin(["FILTERED"] if show == "Filtered as noise" else ["LEAN", "SHARP"])]
     if view.empty and split_rows and not show.startswith("Off-market"):
         st.info("Nothing reaches LEAN right now. Choose Everything to see the full board.")
-    cols = ["WHEN", "GAME", "MARKET", "PICK", "TICKETS_%", "HANDLE_%", "GAP", "BET_SIZE_X", "TOWARD", "CHECKS", "TIER", "FAIR_%", "VS_MKT_EV_%", "REF_BOOKS", "NOTE"]
+    cols = ["WHEN", "GAME", "MARKET", "PICK", "TICKETS_%", "HANDLE_%", "GAP", "BET_SIZE_X", "TOWARD", "CHECKS", "TIER", "PIN_EV_%", "FAIR_%", "VS_MKT_EV_%", "REF_BOOKS", "NOTE"]
     payload = view.reset_index(drop=True)
-    row_click.clickable_table(st, payload[cols], payload, open_in_audit, "aud_board", use_container_width=True, hide_index=True)
-    st.caption("How to read it: one row per game and market, showing the side with the money. CHECKS = how many of 5 yes/no checks are met: "
-               "(1) money gap of 15+ points, (2) bigger bets, (3) the line moved toward the pick, (4) the signal held 30 minutes, (5) a market tell "
-               "(reverse movement, an early / late move, or a key-number cross). LEAN = the money is on this side. SHARP = money, line move, "
-               "30-minute hold and a tell all agree. FILTERED = it would be LEAN / SHARP but failed a noise filter. NOTE says what a LEAN still needs. "
-               "TOWARD = how far the line has moved toward the pick since this app first saw it (negative = away). BET_SIZE_X = how many times bigger "
-               "the average bet is on this side than the other. FAIR_% = what the other books say the side's chance is (vig removed, averaged); VS_MKT_EV_% = "
-               "what a bet at DraftKings' price is worth if that is right (REF_BOOKS = how many books agree; blank = too few comparable books).")
+    row_click.clickable_table(st, payload[[c for c in cols if c in payload.columns]], payload, open_in_audit, "aud_board", use_container_width=True, hide_index=True)
+    st.caption("Whale board (context, not proven to win on its own): one row per game and market, showing the side with the money. CHECKS = how many of 5 "
+               "yes/no checks are met: (1) money gap of 15+ points, (2) bigger bets, (3) the line moved toward the pick, (4) the signal held 30 "
+               "minutes, (5) a market tell. LEAN = the money is on this side. SHARP = money, line move, 30-minute hold and a tell all agree. "
+               "FILTERED = it would be LEAN / SHARP but failed a noise filter. PIN_EV_% = the Pinnacle value check for that side.")
     if diag:
         with st.expander("🔧 Splits diagnostics"):
             st.code(diag)
@@ -460,6 +502,16 @@ def render_audit(league: str, games: list[dict[str, Any]], odds_key: str, split_
             warn = pair_warning(pd.to_numeric(pair["TICKETS_%"], errors="coerce").dropna().tolist(), pd.to_numeric(pair["HANDLE_%"], errors="coerce").dropna().tolist())
             st.caption(warn or "In a two-way market the sides mirror each other: the money is on the side with the positive gap.")
     if market in FEATURED_MARKETS and book.get("key") == "draftkings":
+        pe = sharp_price.evaluate(game, market, name, line, price, league, outcomes)
+        st.markdown("### 💰 Pinnacle price check")
+        if pe["PIN_FAIR_%"] is None:
+            st.caption("Pinnacle has no comparable price for this side (not priced, or its line is more than "
+                       f"{sharp_price.MAX_LINE_DIFF:g} points away). Tick Compare against Pinnacle in the sidebar if it's off.")
+        else:
+            msg = (f"Pinnacle: {pe['PIN_FAIR_%']:.1f}% fair chance (its line {pe['PIN_LINE'] if pe['PIN_LINE'] is not None else 'moneyline'} "
+                   f"at {format_price(pe['PIN_PRICE'])}). At DraftKings' {format_price(price)} that is **{pe['PIN_EV_%']:+.1f}%** per bet.")
+            (st.success if pe["PLAY"] == "PLAY" else st.info if pe["PLAY"] == "THIN" else st.caption)(
+                ("💰 PLAY. " if pe["PLAY"] == "PLAY" else "➖ About fair. " if pe["PLAY"] == "THIN" else "No value. ") + msg)
         refs = pd.DataFrame(market_edge.reference_rows(game, market, name, line, "draftkings", now))
         st.markdown("### 📡 Other books on this pick")
         if refs.empty:
@@ -487,12 +539,17 @@ def render_log(league: str, odds_key: str, now: pd.Timestamp) -> None:
     """Signal log, validation tables and grading."""
     signals = all_signals()
     st.markdown("### 📒 Does the Auditor beat the market?")
+    st.markdown("**💰 PLAY picks (DraftKings beats Pinnacle)**")
+    for line in audit_log.play_verdict(signals):
+        (st.success if "real edge" in line else st.info)(line)
+    st.markdown("**🐋 Whale signals**")
     n_col = int(signals["LOGGED_BY"].eq("collector").sum()) if not signals.empty else 0
     st.caption(f"{len(signals)} picks: {len(signals) - n_col} logged by this app, {n_col} by the background collector.")
     for line in audit_log.verdict(signals):
         st.info(line)
     if not signals.empty:
-        st.markdown("**By tier** (LOW / HIGH = 95% range; BEAT_CLOSE_% = picks whose line was better than the last line the app saw)")
+        st.markdown("**By tier** (LOW / HIGH = 95% range; BEAT_CLOSE_% = picks whose line was better than the last line the app saw; "
+                    "PIN_CLV_EV_% = average value against Pinnacle's last price before the start, BEAT_PIN_% = share above zero)")
         st.dataframe(audit_log.summary(signals, "TIER").round(1), use_container_width=True, hide_index=True)
         st.markdown("**By source** (why the pick was logged: off-market price, whale money, both, or filtered as noise)")
         st.dataframe(audit_log.summary(signals, "SOURCE").round(1), use_container_width=True, hide_index=True)
@@ -529,7 +586,8 @@ def main() -> None:
     st.set_page_config(page_title="Universal Sharp & Whale Action Auditor", page_icon="⚡", layout="wide")
     st.markdown(CSS, unsafe_allow_html=True)
     st.title("⚡ Universal Sharp & Whale Action Auditor")
-    st.markdown("Live odds from **The Odds API** plus handle / bet splits from **DraftKings Network**, scored on a five-check whale checklist.")
+    st.markdown("**PLAY** = DraftKings is paying more than **Pinnacle** (the sharpest book) says the side is worth. "
+                "Handle / bet splits from **DraftKings Network** and the five whale checks are shown as context.")
 
     cloud_store.configure(load_secret("GITHUB_GIST_TOKEN"))
     league, odds_key, override, manual = render_sidebar()
@@ -561,14 +619,21 @@ def main() -> None:
     split_hist = get_split_history()
     st.session_state["aud_games"] = games
     scan_hist, scan_splits = with_collector(history, split_hist, games)
-    best, all_sides = scan_board(games, league, split_rows, scan_hist, now, scan_splits, news_ids)
+    pin_hist, n_pin = append_new(get_pin_history(), sharp_price.pin_rows(games, league, now.isoformat()))
+    if n_pin:
+        store_pin_history(prune(pin_hist, now))
+        pin_hist = get_pin_history()
+    best, all_sides = scan_board(games, league, split_rows, scan_hist, now, scan_splits, news_ids, pin_history=pin_hist)
     split_hist, n_split = sh.append_new(split_hist, sh.rows_from_sides(all_sides, now.isoformat()))
     if n_split:
         store_split_history(sh.prune(split_hist, now))
 
     before = get_signals()
     signals, n_new = audit_log.record(before, best, league, now.isoformat(), extra=all_sides)
-    signals = audit_log.finalize_clv(audit_log.update_closing(signals, all_sides, now), now)
+    signals, n_play = audit_log.record_plays(signals, all_sides, league, now.isoformat())
+    signals = audit_log.update_closing(signals, all_sides, now)
+    signals = audit_log.finalize_clv(sharp_price.update_pin_close(signals, games, league, now), now)
+    n_new += n_play
     if n_new or not signals.equals(before):
         store_signals(signals)
 
